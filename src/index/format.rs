@@ -3,7 +3,7 @@ use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use crate::error::Error;
 use crate::{
     error::{self, FastaError},
-    fasta::FastaReader,
+    fasta::{FastaReader, SeqWindow},
     gtf::{Strand, Transcript},
     index::{
         ISOMX_VERSION, JunctionPool, SpliceSitePair, SpliceSitePool, SpliceSiteSpan, StringPool,
@@ -363,8 +363,8 @@ impl ChromBlockBuilder {
     pub fn add_tx(
         &mut self,
         gtf_tx: Transcript,
-        chrom_name: &str,
         refr: &mut FastaReader,
+        ref_window: &mut SeqWindow,
         seqr: &mut Option<FastaReader>,
     ) -> error::Result<TxSummary> {
         // let intron:Vec<u32> = gtf_tx.exons.iter().flat_map(|(e1,e2)|[*e1,*e2]).collect::<Vec<_>>();
@@ -384,11 +384,10 @@ impl ChromBlockBuilder {
             // if mono-exon, dont need to do this calculation
             (0, Vec::new())
         } else {
-            let reference_seq = refr.fetch(
-                chrom_name,
+            let reference_seq = refr.fetch_in_window(
+                ref_window,
                 gtf_tx.get_0based_start() as usize,
                 gtf_tx.end as usize,
-                true,
             )?;
 
             let mut exon_offsets: Vec<(u32, u32)> = gtf_tx.get_0based_exon_relative_offset();

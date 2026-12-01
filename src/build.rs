@@ -6,7 +6,7 @@ use std::{
 
 use crate::{
     error::{self, Error},
-    fasta::{FaType, FastaReader},
+    fasta::{FaType, FastaReader, SeqWindow},
     gtf::{ChromID, GtfReader, Strand},
     index::{AttrIndexBuilder, ChromBlockBuilder, IndexBuilder},
 };
@@ -157,6 +157,10 @@ where
     let mut skipped_gene_ids = HashSet::new();
     let mut current_chrom_id = 0u16;
     let mut chrom_block: Option<ChromBlockBuilder> = None;
+    // Forward-only reference window for the current chromosome. Transcripts
+    // arrive sorted by (chromosome, start), so each reference base is read at
+    // most once and only regions covered by multi-exon transcripts are read.
+    let mut ref_window: Option<SeqWindow> = None;
     let mut next_transcript_idx = 0u64;
 
     while let Some(mut transcript) = gtf_reader.next()? {
@@ -173,6 +177,7 @@ where
             }
 
             current_chrom_id = transcript.chrom_id;
+            ref_window = None;
             if missing_chrom_ids.contains(&current_chrom_id) {
                 emit(BuildEvent::SkippingChromosome {
                     name: chrom_name.clone(),
@@ -189,6 +194,7 @@ where
                         reason: format!("missing output chromosome id for {chrom_name}"),
                     })?;
                 chrom_block = Some(ChromBlockBuilder::init(output_chrom_id));
+                ref_window = Some(reference.window(&chrom_name)?);
             }
         }
 
@@ -201,6 +207,9 @@ where
         transcript.set_gidx(next_transcript_idx);
         let attribute = transcript.attr_string.clone();
         let gene_id = transcript.gene_id.clone();
+        let window = ref_window.as_mut().ok_or_else(|| Error::IndexBuild {
+            reason: "cannot access reference window".to_string(),
+        })?;
         let summary = chrom_block
             .as_mut()
             .ok_or_else(|| Error::IndexBuild {
@@ -208,8 +217,8 @@ where
             })?
             .add_tx(
                 transcript,
-                &chrom_name,
                 &mut reference,
+                window,
                 &mut transcript_sequences,
             )?;
 

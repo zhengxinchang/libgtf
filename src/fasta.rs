@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead, Seek, SeekFrom},
+    io::{BufRead, Read, Seek, SeekFrom},
     path::Path,
 };
 
@@ -19,6 +19,33 @@ pub struct FastaReader {
 
     /// Maps raw FASTA seqid → index into the fai::Index Vec.
     name_to_idx: FxHashMap<String, u32>,
+}
+
+/// Minimum number of bases read per window extension, so that runs of
+/// short, nearby requests do not each cost a seek + read.
+const WINDOW_READAHEAD: usize = 64 * 1024;
+
+/// Forward-only window over one sequence, for callers whose requests arrive
+/// in non-decreasing start order (transcripts sorted by position).
+///
+/// Bases before the current request start are discarded, gaps between
+/// requests are skipped with a seek, and each base is read from disk at most
+/// once. Total I/O is therefore the union of requested spans, and memory is
+/// bounded by the widest group of overlapping requests rather than by the
+/// sequence length. A request starting before the window restarts it, which
+/// stays correct but loses the read-once guarantee.
+pub(crate) struct SeqWindow {
+    seqid: String,
+    seq_len: usize,
+    offset: u64,
+    line_bases: usize,
+    line_width: usize,
+    /// 0-based sequence position of `buf[head]`.
+    start: usize,
+    head: usize,
+    buf: Vec<u8>,
+    /// Scratch buffer for raw file bytes (with line terminators).
+    raw: Vec<u8>,
 }
 
 impl FastaReader {
@@ -129,6 +156,107 @@ impl FastaReader {
 
     pub fn seqids(&self) -> impl Iterator<Item = &str> {
         self.name_to_idx.keys().map(String::as_str)
+    }
+
+    /// Create an empty forward-only window over `seqid`. Nothing is read
+    /// until the first [`FastaReader::fetch_in_window`] call.
+    pub(crate) fn window(&self, seqid: &str) -> Result<SeqWindow, FastaError> {
+        let idx = self
+            .name_to_idx
+            .get(seqid)
+            .copied()
+            .ok_or_else(|| FastaError::SeqIdNotFound(seqid.to_string()))? as usize;
+        let record = &self.reader.index().as_ref()[idx];
+
+        Ok(SeqWindow {
+            seqid: seqid.to_string(),
+            seq_len: record.length() as usize,
+            offset: record.offset(),
+            line_bases: record.line_bases() as usize,
+            line_width: record.line_width() as usize,
+            start: 0,
+            head: 0,
+            buf: Vec::new(),
+            raw: Vec::new(),
+        })
+    }
+
+    /// Return bases `[start, end)` (0-based, half-open) of the window's
+    /// sequence, with the same content as [`FastaReader::fetch`].
+    pub(crate) fn fetch_in_window<'w>(
+        &mut self,
+        window: &'w mut SeqWindow,
+        start: usize,
+        end: usize,
+    ) -> Result<&'w [u8], FastaError> {
+        if end > window.seq_len || start > end {
+            return Err(FastaError::OutOfBounds {
+                seqid: window.seqid.clone(),
+                start,
+                end,
+                seq_len: window.seq_len,
+            });
+        }
+
+        let mut window_end = window.start + (window.buf.len() - window.head);
+        if start < window.start || start >= window_end {
+            // Gap (or out-of-order request): skip straight to `start`.
+            window.buf.clear();
+            window.head = 0;
+            window.start = start;
+            window_end = start;
+        } else {
+            // Discard bases no later request can need.
+            window.head += start - window.start;
+            window.start = start;
+            // Compact lazily so the memmove cost stays amortized O(1)/base.
+            if window.head > window.buf.len() / 2 {
+                window.buf.drain(..window.head);
+                window.head = 0;
+            }
+        }
+
+        if end > window_end {
+            let read_end = end.max(window_end + WINDOW_READAHEAD).min(window.seq_len);
+            self.read_bases_into(window, window_end, read_end)?;
+        }
+
+        Ok(&window.buf[window.head..window.head + (end - start)])
+    }
+
+    /// Append bases `[from, to)` of the window's sequence to its buffer,
+    /// using one contiguous read and per-line copies to drop terminators.
+    fn read_bases_into(
+        &mut self,
+        window: &mut SeqWindow,
+        from: usize,
+        to: usize,
+    ) -> Result<(), FastaError> {
+        let (offset, line_bases, line_width) =
+            (window.offset, window.line_bases, window.line_width);
+        let file_pos = |pos: usize| offset + ((pos / line_bases) * line_width + pos % line_bases) as u64;
+
+        let raw_start = file_pos(from);
+        let raw_len = (file_pos(to - 1) + 1 - raw_start) as usize;
+        window.raw.resize(raw_len, 0);
+
+        let inner = self.reader.get_mut();
+        inner
+            .seek(SeekFrom::Start(raw_start))
+            .map_err(FastaError::Io)?;
+        inner.read_exact(&mut window.raw).map_err(FastaError::Io)?;
+
+        window.buf.reserve(to - from);
+        let mut pos = from;
+        while pos < to {
+            let take = (line_bases - pos % line_bases).min(to - pos);
+            let raw_idx = (file_pos(pos) - raw_start) as usize;
+            window
+                .buf
+                .extend_from_slice(&window.raw[raw_idx..raw_idx + take]);
+            pos += take;
+        }
+        Ok(())
     }
 }
 

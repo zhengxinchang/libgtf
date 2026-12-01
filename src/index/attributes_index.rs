@@ -158,6 +158,9 @@ pub struct AttrIndexBuilder {
     blob_offset: usize, // current write cursor; starts at HEADER_SIZE, grows with each dump_attr
     tx_idx_to_raw_attr_span: Vec<RawStringSpan>,
     file: BufWriter<File>,
+    /// Reused across `dump_attr` calls; creating a zstd context per
+    /// transcript dominated the cost of writing the sidecar.
+    compressor: zstd::bulk::Compressor<'static>,
 }
 
 impl AttrIndexBuilder {
@@ -184,6 +187,9 @@ impl AttrIndexBuilder {
                 })?
             ],
             file,
+            compressor: zstd::bulk::Compressor::new(3).map_err(|e| Error::InvalidIndex {
+                reason: e.to_string(),
+            })?,
         })
     }
 
@@ -201,9 +207,12 @@ impl AttrIndexBuilder {
                 ),
             });
         }
-        let compressed = zstd::encode_all(data.as_slice(), 3).map_err(|e| Error::InvalidIndex {
-            reason: e.to_string(),
-        })?;
+        let compressed = self
+            .compressor
+            .compress(&data)
+            .map_err(|e| Error::InvalidIndex {
+                reason: e.to_string(),
+            })?;
         let offset = u64::try_from(self.blob_offset).map_err(|_| Error::InvalidIndex {
             reason: format!("blob offset {} exceeded u64", self.blob_offset),
         })?;

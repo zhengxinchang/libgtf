@@ -1,0 +1,11 @@
+/target
+
+# large local test data (symlinks)
+/tests/*.gtf.gz
+/tests/*.fa
+/tests/*.fa.fai
+
+# profiling output
+perf.data*
+flamegraph.svg
+examples/

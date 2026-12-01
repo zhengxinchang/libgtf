@@ -300,3 +300,96 @@ fn build_index_pipeline_reports_events_and_writes_readable_indexes() {
 
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn fasta_window_matches_direct_fetch() {
+    use crate::error::FastaError;
+    use crate::fasta::{FaType, FastaReader};
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("libgtf-window-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+
+    // Two sequences with different line layouts: LF with 7 bases per line,
+    // and CRLF with 60 bases per line. Long enough to cross the readahead.
+    let mut state = 12345u64;
+    let mut random_seq = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|_| {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                b"ACGTacgtN"[(state >> 33) as usize % 9]
+            })
+            .collect()
+    };
+    let seqs = [
+        ("chrA", random_seq(300_001), 7usize, "\n"),
+        ("chrB", random_seq(150_000), 60usize, "\r\n"),
+    ];
+    let mut fasta = Vec::new();
+    let mut fai = String::new();
+    for (name, seq, line_bases, eol) in &seqs {
+        fasta.extend_from_slice(format!(">{name}\n").as_bytes());
+        let offset = fasta.len();
+        for line in seq.chunks(*line_bases) {
+            fasta.extend_from_slice(line);
+            fasta.extend_from_slice(eol.as_bytes());
+        }
+        fai.push_str(&format!(
+            "{name}\t{}\t{offset}\t{line_bases}\t{}\n",
+            seq.len(),
+            line_bases + eol.len()
+        ));
+    }
+    let fasta_path = root.join("ref.fa");
+    fs::write(&fasta_path, &fasta).unwrap();
+    fs::write(root.join("ref.fa.fai"), fai).unwrap();
+
+    let mut direct = FastaReader::open(&fasta_path, FaType::Ref).unwrap();
+    let mut windowed = FastaReader::open(&fasta_path, FaType::Ref).unwrap();
+
+    for (name, seq, _, _) in &seqs {
+        let len = seq.len();
+        // Sorted by start: overlaps, nested spans, line-boundary edges,
+        // extensions past the readahead, gaps larger than the readahead,
+        // an empty range and the final base.
+        let mut requests = vec![
+            (0, 1),
+            (0, 20),
+            (3, 10),
+            (6, 8),
+            (6, 70_000),
+            (100, 120),
+            (69_990, 140_000),
+            (200_000, 200_013).min((len - 20, len - 7)),
+            (len - 30, len),
+            (len - 1, len),
+            (len, len),
+        ];
+        requests.sort();
+        // Out-of-order request: restarts the window but must stay correct.
+        requests.push((5, 50));
+        requests.push((10, 70_100));
+
+        let mut window = windowed.window(name).unwrap();
+        for (start, end) in requests {
+            let expected = direct.fetch(name, start, end, true).unwrap();
+            assert_eq!(&expected[..], &seq[start..end]);
+            let got = windowed.fetch_in_window(&mut window, start, end).unwrap();
+            assert_eq!(got, &expected[..], "{name} [{start}, {end})");
+        }
+
+        assert!(matches!(
+            windowed.fetch_in_window(&mut window, len - 5, len + 1),
+            Err(FastaError::OutOfBounds { .. })
+        ));
+    }
+    assert!(matches!(
+        windowed.window("missing"),
+        Err(FastaError::SeqIdNotFound(_))
+    ));
+
+    fs::remove_dir_all(root).unwrap();
+}
