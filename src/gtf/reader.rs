@@ -27,7 +27,9 @@ use crate::gtf::bucket::SortedBucket;
 
 pub type ChromID = u16;
 
-const BUCKET_COUNT: usize = 32;
+/// Upper bound for the GTF bucket count. All sorted bucket files are open at
+/// once during the k-way merge, so this stays well below common fd limits.
+pub const MAX_BUCKET_COUNT: usize = 512;
 
 /// gtf characteristics
 #[derive(Debug, Clone)]
@@ -148,19 +150,34 @@ pub struct GtfReader {
 }
 
 impl GtfReader {
-    pub fn new<P: AsRef<Path>>(path: P) -> Result<Self> {
+    /// Open a GTF and sort its transcripts using `bucket_count` temporary
+    /// buckets, created next to the input file.
+    ///
+    /// Transcripts are hashed by `transcript_id` into buckets; each bucket is
+    /// loaded into memory whole when it is aggregated, and every bucket file
+    /// is open at once during the merge. More buckets lower peak memory but
+    /// open more files. The output order does not depend on `bucket_count`.
+    /// It must be in `1..=MAX_BUCKET_COUNT`.
+    pub fn new<P: AsRef<Path>>(path: P, bucket_count: usize) -> Result<Self> {
+        validate_bucket_count(bucket_count)?;
         let path = path.as_ref();
         let temp_dir = make_temp_dir(path)?;
-        Self::new_with_temp_dir(path, temp_dir)
+        Self::new_with_temp_dir(path, temp_dir, bucket_count)
     }
 
-    pub fn new_in<P: AsRef<Path>, Q: AsRef<Path>>(input: P, temp_parent: Q) -> Result<Self> {
+    /// Like [`GtfReader::new`], with temporary files under `temp_parent`.
+    pub fn new_in<P: AsRef<Path>, Q: AsRef<Path>>(
+        input: P,
+        temp_parent: Q,
+        bucket_count: usize,
+    ) -> Result<Self> {
+        validate_bucket_count(bucket_count)?;
         let path = input.as_ref();
         let temp_dir = make_temp_dir_in(temp_parent.as_ref())?;
-        Self::new_with_temp_dir(path, temp_dir)
+        Self::new_with_temp_dir(path, temp_dir, bucket_count)
     }
 
-    fn new_with_temp_dir(path: &Path, temp_dir: PathBuf) -> Result<Self> {
+    fn new_with_temp_dir(path: &Path, temp_dir: PathBuf, bucket_count: usize) -> Result<Self> {
         let file_size = fs::metadata(path)?.len();
         let mut temp_cleanup = TempDirCleanup::new(temp_dir.clone());
         let bucket_dir = temp_dir.join("buckets");
@@ -168,8 +185,8 @@ impl GtfReader {
         fs::create_dir(&bucket_dir)?;
         fs::create_dir(&sorted_dir)?;
 
-        let bucket_paths = numbered_paths(&bucket_dir, "bucket", "events", BUCKET_COUNT);
-        let sorted_paths = numbered_paths(&sorted_dir, "bucket", "sorted", BUCKET_COUNT);
+        let bucket_paths = numbered_paths(&bucket_dir, "bucket", "events", bucket_count);
+        let sorted_paths = numbered_paths(&sorted_dir, "bucket", "sorted", bucket_count);
 
         let mut buckets = bucket_paths
             .iter()
@@ -226,7 +243,7 @@ impl GtfReader {
             }
 
             let hash = xxhash_rust::xxh3::xxh3_64(tx_id.as_bytes());
-            let bucket_idx = (hash as usize) % BUCKET_COUNT;
+            let bucket_idx = (hash as usize) % bucket_count;
 
             match gtf_record.feature {
                 "transcript" => {
@@ -595,6 +612,15 @@ fn numbered_paths(dir: &Path, prefix: &str, ext: &str, count: usize) -> Vec<Path
     (0..count)
         .map(|idx| dir.join(format!("{prefix}_{idx:05}.{ext}")))
         .collect()
+}
+
+fn validate_bucket_count(bucket_count: usize) -> Result<()> {
+    if bucket_count == 0 || bucket_count > MAX_BUCKET_COUNT {
+        return Err(Error::InvalidConfig {
+            reason: format!("bucket_count must be in 1..={MAX_BUCKET_COUNT}, got {bucket_count}"),
+        });
+    }
+    Ok(())
 }
 
 fn make_temp_dir(input_path: &Path) -> io::Result<PathBuf> {

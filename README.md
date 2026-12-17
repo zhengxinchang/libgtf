@@ -42,6 +42,7 @@ fn main() -> libgtf::error::Result<()> {
         isoms_output: PathBuf::from("sample.isoms"),
         skip_missing_reference_seqids: false,
         temp_dir: None,
+        bucket_count: 32,
     })?;
 
     println!("indexed {} transcripts", report.transcript_count);
@@ -126,7 +127,7 @@ whole GTF does not have to be retained in memory.
 use libgtf::gtf::GtfReader;
 
 fn read_gtf() -> libgtf::error::Result<()> {
-    let mut reader = GtfReader::new("sample.gtf.gz")?;
+    let mut reader = GtfReader::new("sample.gtf.gz", 32)?;
 
     println!("{} chromosomes", reader.profile().chrom_names.len());
     while let Some(tx) = reader.next()? {
@@ -136,8 +137,11 @@ fn read_gtf() -> libgtf::error::Result<()> {
 }
 ```
 
-Use `GtfReader::new_in(input, temp_parent)` to choose the parent directory for
-temporary files. `GtfReader` deliberately does not implement `Iterator` because
+The second argument is the number of temporary buckets used for sorting
+(`1..=MAX_BUCKET_COUNT`). More buckets lower peak memory but keep more files
+open at once; the output order is the same for any bucket count. Use
+`GtfReader::new_in(input, temp_parent, bucket_count)` to choose the parent
+directory for temporary files. `GtfReader` deliberately does not implement `Iterator` because
 reading can fail; call its fallible `next() -> Result<Option<Transcript>>`
 method instead.
 

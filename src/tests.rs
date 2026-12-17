@@ -265,6 +265,7 @@ fn build_index_pipeline_reports_events_and_writes_readable_indexes() {
         isoms_output: isoms_path.clone(),
         skip_missing_reference_seqids: false,
         temp_dir: Some(temp_parent.clone()),
+        bucket_count: 32,
     };
     let mut events = Vec::new();
     let report = build_index_with_events(&config, |event| events.push(event)).unwrap();
@@ -297,6 +298,92 @@ fn build_index_pipeline_reports_events_and_writes_readable_indexes() {
     let mut attributes = AttrIndexReader::open(&isoms_path).unwrap();
     assert!(attributes.get_attr(0).unwrap().is_some());
     assert!(temp_parent.read_dir().unwrap().next().is_none());
+
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn build_index_output_does_not_depend_on_bucket_count() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("libgtf-buckets-{}-{stamp}", std::process::id()));
+    let temp_parent = root.join("tmp");
+    fs::create_dir_all(&temp_parent).unwrap();
+
+    let fasta_path = root.join("reference.fa");
+    let sequence = "AAAAAGTAAGCCCCCCCCCCAAAAAAAAAAAAAAAAAAAA";
+    fs::write(&fasta_path, format!(">chr1\n{sequence}\n")).unwrap();
+    fs::write(
+        root.join("reference.fa.fai"),
+        format!(
+            "chr1\t{}\t6\t{}\t{}\n",
+            sequence.len(),
+            sequence.len(),
+            sequence.len() + 1
+        ),
+    )
+    .unwrap();
+
+    // Many transcripts, some sharing coordinates, so several land in each
+    // bucket and the merge has ties to break on transcript id.
+    let mut gtf = String::new();
+    for i in 0..40u32 {
+        let start = 1 + i % 17;
+        let end = start + 12;
+        let strand = if i % 3 == 0 { '-' } else { '+' };
+        let attrs = format!("gene_id \"g{}\"; transcript_id \"tx{i}\";", i / 4);
+        gtf.push_str(&format!(
+            "chr1\tt\ttranscript\t{start}\t{end}\t.\t{strand}\t.\t{attrs}\n"
+        ));
+        gtf.push_str(&format!(
+            "chr1\tt\texon\t{start}\t{}\t.\t{strand}\t.\t{attrs}\n",
+            start + 3
+        ));
+        gtf.push_str(&format!(
+            "chr1\tt\texon\t{}\t{end}\t.\t{strand}\t.\t{attrs}\n",
+            start + 8
+        ));
+    }
+    let gtf_path = root.join("input.gtf");
+    fs::write(&gtf_path, gtf).unwrap();
+
+    let build = |bucket_count: usize| {
+        let isomx = root.join(format!("out{bucket_count}.isomx"));
+        let isoms = root.join(format!("out{bucket_count}.isoms"));
+        let config = BuildConfig {
+            gtf_path: gtf_path.clone(),
+            reference_fasta: fasta_path.clone(),
+            transcript_fasta: None,
+            isomx_output: isomx.clone(),
+            isoms_output: isoms.clone(),
+            skip_missing_reference_seqids: false,
+            temp_dir: Some(temp_parent.clone()),
+            bucket_count,
+        };
+        build_index_with_events(&config, |_| {}).map(|report| {
+            assert_eq!(report.transcript_count, 40);
+            (fs::read(isomx).unwrap(), fs::read(isoms).unwrap())
+        })
+    };
+
+    let expected = build(1).unwrap();
+    for bucket_count in [2, 7, 32, crate::gtf::MAX_BUCKET_COUNT] {
+        assert!(
+            build(bucket_count).unwrap() == expected,
+            "index differs with bucket_count = {bucket_count}"
+        );
+    }
+
+    for bad in [0, crate::gtf::MAX_BUCKET_COUNT + 1] {
+        assert!(matches!(
+            build(bad),
+            Err(crate::error::Error::InvalidConfig { .. })
+        ));
+    }
+    // Rejected configs must not leave temporary directories behind.
+    assert_eq!(fs::read_dir(&temp_parent).unwrap().count(), 0);
 
     fs::remove_dir_all(root).unwrap();
 }

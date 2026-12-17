@@ -12,6 +12,9 @@ pub enum Error {
     #[error(transparent)]
     Fasta(#[from] FastaError),
 
+    #[error("invalid configuration: {reason}")]
+    InvalidConfig { reason: String },
+
     #[error("failed to build index: {reason}")]
     IndexBuild { reason: String },
 

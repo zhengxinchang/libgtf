@@ -45,6 +45,10 @@ pub struct BuildConfig {
     pub isoms_output: PathBuf,
     pub skip_missing_reference_seqids: bool,
     pub temp_dir: Option<PathBuf>,
+    /// Number of temporary buckets used to sort the GTF, in
+    /// `1..=gtf::MAX_BUCKET_COUNT`. See [`GtfReader::new`] for the trade-off.
+    /// Does not change the index that is written.
+    pub bucket_count: usize,
 }
 
 #[non_exhaustive]
@@ -76,8 +80,8 @@ where
 
     emit(BuildEvent::IndexingGtf);
     let mut gtf_reader = match &config.temp_dir {
-        Some(temp_dir) => GtfReader::new_in(&config.gtf_path, temp_dir)?,
-        None => GtfReader::new(&config.gtf_path)?,
+        Some(temp_dir) => GtfReader::new_in(&config.gtf_path, temp_dir, config.bucket_count)?,
+        None => GtfReader::new(&config.gtf_path, config.bucket_count)?,
     };
     let profile = gtf_reader.profile().clone();
 

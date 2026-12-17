@@ -4,7 +4,7 @@ use crate::error::Error;
 use crate::error::Result;
 use core::fmt;
 
-pub use reader::{ChromID, GtfProfile, GtfReader, Transcript};
+pub use reader::{ChromID, GtfProfile, GtfReader, MAX_BUCKET_COUNT, Transcript};
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
