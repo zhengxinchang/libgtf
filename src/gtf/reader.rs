@@ -5,6 +5,7 @@ use std::{
     fs::{self},
     io::{self, BufRead},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering as AtomicOrdering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -26,7 +27,7 @@ use crate::gtf::bucket::SortedBucket;
 
 pub type ChromID = u16;
 
-const BUCKET_COUNT: usize = 256;
+const BUCKET_COUNT: usize = 32;
 
 /// gtf characteristics
 #[derive(Debug, Clone)]
@@ -601,12 +602,47 @@ fn make_temp_dir(input_path: &Path) -> io::Result<PathBuf> {
     make_temp_dir_in(parent)
 }
 
+/// Per-process sequence number for temp dir names. Threads of one process share the pid and
+/// may read the same timestamp, so the sequence number keeps their names distinct.
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
 fn make_temp_dir_in(parent: &Path) -> io::Result<PathBuf> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|err| io::Error::other(err.to_string()))?
         .as_nanos();
-    let dir = parent.join(format!(".isomatch-index-{}-{stamp}", std::process::id()));
+    let seq = TEMP_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let dir = parent.join(format!(
+        ".isomatch-index-{}-{seq}-{stamp}",
+        std::process::id()
+    ));
     fs::create_dir(&dir)?;
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_temp_dir_in_is_unique_across_threads() {
+        let root = std::env::temp_dir().join(format!("libgtf-tempdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+
+        let dirs: Vec<PathBuf> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..16)
+                .map(|_| scope.spawn(|| make_temp_dir_in(&root)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap().unwrap())
+                .collect()
+        });
+
+        let unique: FxHashSet<&PathBuf> = dirs.iter().collect();
+        assert_eq!(unique.len(), dirs.len());
+        assert!(dirs.iter().all(|dir| dir.is_dir()));
+        fs::remove_dir_all(&root).unwrap();
+    }
 }
